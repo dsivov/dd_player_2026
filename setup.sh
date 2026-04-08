@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# setup.sh - Prepare build environment for ddplayer DAC kernel module
+#
+# Usage:
+#   ./setup.sh <kernel-branch>     # e.g. ./setup.sh rpi-6.6.y
+#   ./setup.sh --on-pi             # build natively on the Pi using running kernel
+#   ./setup.sh --clean             # remove downloaded kernel sources
+#
+# Examples:
+#   ./setup.sh rpi-6.6.y           # cross-compile for RPi kernel 6.6
+#   ./setup.sh rpi-6.12.y          # cross-compile for RPi kernel 6.12
+#   ./setup.sh --on-pi             # native build on the Pi itself
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KERNEL_DIR="${SCRIPT_DIR}/kernel_src"
+RPI_KERNEL_REPO="https://github.com/raspberrypi/linux.git"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <kernel-branch> | --on-pi | --clean
+
+Options:
+  <kernel-branch>   RPi kernel branch to build against (e.g. rpi-6.6.y, rpi-6.12.y)
+  --on-pi           Build natively on a Raspberry Pi using the running kernel
+  --clean           Remove downloaded kernel sources
+
+Cross-compilation prerequisites (host machine):
+  - git, make, bc, bison, flex, libssl-dev, device-tree-compiler
+  - For arm64: gcc-aarch64-linux-gnu
+  - For arm32: gcc-arm-linux-gnueabihf
+
+Native compilation (on RPi):
+  - sudo apt install raspberrypi-kernel-headers build-essential device-tree-compiler
+EOF
+    exit 1
+}
+
+check_host_deps() {
+    local missing=()
+    for cmd in git make bc bison flex dtc; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        error "Missing required tools: ${missing[*]}
+Install with: sudo apt install git make bc bison flex device-tree-compiler libssl-dev"
+    fi
+}
+
+detect_cross_compiler() {
+    # Detect target arch and cross compiler
+    local arch="$1"
+    if [[ "$arch" == "arm64" ]]; then
+        if command -v aarch64-linux-gnu-gcc &>/dev/null; then
+            echo "aarch64-linux-gnu-"
+        else
+            error "Cross compiler not found. Install with: sudo apt install gcc-aarch64-linux-gnu"
+        fi
+    else
+        if command -v arm-linux-gnueabihf-gcc &>/dev/null; then
+            echo "arm-linux-gnueabihf-"
+        else
+            error "Cross compiler not found. Install with: sudo apt install gcc-arm-linux-gnueabihf"
+        fi
+    fi
+}
+
+select_defconfig() {
+    local branch="$1"
+    local arch="$2"
+
+    # Extract kernel version from branch name (e.g. rpi-6.6.y -> 6.6)
+    local ver
+    ver=$(echo "$branch" | sed -n 's/rpi-\([0-9]*\.[0-9]*\).*/\1/p')
+
+    if [[ "$arch" == "arm64" ]]; then
+        echo "bcm2711_defconfig"
+    else
+        echo "bcm2709_defconfig"
+    fi
+}
+
+setup_cross_compile() {
+    local branch="$1"
+
+    info "Setting up cross-compilation for branch: $branch"
+    check_host_deps
+
+    # Prompt for target arch
+    echo ""
+    echo "Select target architecture:"
+    echo "  1) arm64  - RPi 3/4/5 (64-bit, recommended)"
+    echo "  2) arm    - RPi 2/3/4 (32-bit)"
+    echo ""
+    read -rp "Choice [1]: " arch_choice
+    arch_choice="${arch_choice:-1}"
+
+    local arch kernel_img
+    case "$arch_choice" in
+        1) arch="arm64"; kernel_img="Image" ;;
+        2) arch="arm"; kernel_img="zImage" ;;
+        *) error "Invalid choice" ;;
+    esac
+
+    local cross_compile
+    cross_compile=$(detect_cross_compiler "$arch")
+    local defconfig
+    defconfig=$(select_defconfig "$branch" "$arch")
+
+    # Clone or update kernel source (shallow, single branch)
+    if [[ -d "$KERNEL_DIR" ]]; then
+        info "Kernel source directory exists, updating..."
+        cd "$KERNEL_DIR"
+        local current_branch
+        current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+        if [[ "$current_branch" != "$branch" ]]; then
+            warn "Current branch is '$current_branch', switching to '$branch'..."
+            git fetch origin "$branch" --depth=1
+            git checkout "$branch"
+        else
+            git pull --depth=1 origin "$branch"
+        fi
+    else
+        info "Cloning RPi kernel (shallow, branch $branch)..."
+        git clone --depth=1 --branch "$branch" "$RPI_KERNEL_REPO" "$KERNEL_DIR"
+    fi
+
+    cd "$KERNEL_DIR"
+
+    info "Configuring kernel with $defconfig..."
+    make ARCH="$arch" CROSS_COMPILE="$cross_compile" "$defconfig"
+
+    info "Preparing kernel build system (modules_prepare)..."
+    make ARCH="$arch" CROSS_COMPILE="$cross_compile" modules_prepare
+
+    # Write out a build config for the Makefile to consume
+    local build_conf="${SCRIPT_DIR}/build.conf"
+    cat > "$build_conf" <<CONF
+# Auto-generated by setup.sh - source this or pass vars to make
+KDIR=${KERNEL_DIR}
+ARCH=${arch}
+CROSS_COMPILE=${cross_compile}
+CONF
+
+    info "Setup complete!"
+    echo ""
+    echo "Build the module with:"
+    echo "  cd ${SCRIPT_DIR}"
+    echo "  source build.conf && make KDIR=\$KDIR ARCH=\$ARCH CROSS_COMPILE=\$CROSS_COMPILE"
+    echo ""
+    echo "Or simply:"
+    echo "  cd ${SCRIPT_DIR} && make \$(grep -v '^#' build.conf | tr '\\n' ' ')"
+    echo ""
+}
+
+setup_native() {
+    info "Setting up native build on Raspberry Pi..."
+
+    # Check we're actually on a Pi
+    if [[ ! -f /proc/device-tree/model ]]; then
+        warn "Cannot detect RPi model - are you running this on a Raspberry Pi?"
+    else
+        local model
+        model=$(tr -d '\0' < /proc/device-tree/model)
+        info "Detected: $model"
+    fi
+
+    # Check for kernel headers
+    local kdir="/lib/modules/$(uname -r)/build"
+    if [[ ! -d "$kdir" ]]; then
+        error "Kernel headers not found at $kdir
+Install with: sudo apt install raspberrypi-kernel-headers"
+    fi
+
+    # Check for build tools
+    local missing=()
+    for cmd in make gcc dtc; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        error "Missing tools: ${missing[*]}
+Install with: sudo apt install build-essential device-tree-compiler"
+    fi
+
+    local build_conf="${SCRIPT_DIR}/build.conf"
+    cat > "$build_conf" <<CONF
+# Auto-generated by setup.sh (native build) - source this or pass vars to make
+KDIR=${kdir}
+ARCH=$(uname -m | sed 's/aarch64/arm64/;s/armv7l/arm/')
+CROSS_COMPILE=
+CONF
+
+    info "Setup complete!"
+    echo ""
+    echo "Build with:"
+    echo "  cd ${SCRIPT_DIR} && make"
+    echo ""
+    echo "Install with:"
+    echo "  sudo make install"
+    echo ""
+    echo "Then add to /boot/firmware/config.txt (or /boot/config.txt):"
+    echo "  dtoverlay=ddplayer-dac"
+    echo ""
+}
+
+do_clean() {
+    if [[ -d "$KERNEL_DIR" ]]; then
+        info "Removing kernel source directory..."
+        rm -rf "$KERNEL_DIR"
+        info "Cleaned."
+    else
+        info "Nothing to clean."
+    fi
+    rm -f "${SCRIPT_DIR}/build.conf"
+}
+
+# --- Main ---
+
+[[ $# -lt 1 ]] && usage
+
+case "$1" in
+    --on-pi)
+        setup_native
+        ;;
+    --clean)
+        do_clean
+        ;;
+    -h|--help)
+        usage
+        ;;
+    rpi-*)
+        setup_cross_compile "$1"
+        ;;
+    *)
+        error "Unknown argument: $1
+Branch name should start with 'rpi-' (e.g. rpi-6.6.y)"
+        ;;
+esac
